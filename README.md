@@ -24,8 +24,9 @@ A Markdown editor for Windows with a live preview and Mermaid diagrams.
 3. Open a file with **Ctrl+O**, drop a file onto the window, or pass it on the command line:
    `markdowntown.exe notes.md`.
 
-To see everything the app can do, open `examples\showcase.md` (all Markdown elements,
-formulas, a diagram) and `examples\mermaid.md` (all diagram types).
+Open `examples\showcase.md` for Markdown and formulas or `examples\mermaid.md` for diagrams.
+Use [the Unicode sample](examples/unicode.md) to compare currency symbols, writing systems,
+emoji and fixed-width text in both panes.
 
 Windows SmartScreen may warn about an unrecognized app the first time you run it,
 because the executable is not code-signed. Click **More info → Run anyway**.
@@ -106,3 +107,5 @@ Third-party components are listed with their licenses in `THIRD_PARTY_LICENSES.h
 SIL Open Font License 1.1 — see [licenses/katex-fonts](licenses/katex-fonts). The Ubuntu Bold
 font used for headings is under the Ubuntu Font Licence 1.0 — see
 [licenses/ubuntu-font](licenses/ubuntu-font).
+The Noto Emoji font used for compound emoji is licensed under the SIL Open Font
+License 1.1. See [licenses/noto-emoji](licenses/noto-emoji).

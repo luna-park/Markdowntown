@@ -1,6 +1,7 @@
 # Скриншот клиентской области Markdowntown для визуальной проверки (и, при необходимости, ввод).
 #   .\tools\screenshot.ps1 -Exe target\debug\markdowntown.exe -FileArg examples\showcase.md -Out shot.png
-# Снимки и ввод (-ClickX/-Clicks/-Wheel/-TypeText) требуют активного окна Markdowntown.
+# -PrintWindow снимает только окно запущенного процесса без требования фокуса.
+# Обычный захват и ввод требуют активного окна Markdowntown.
 
 param(
     [Parameter(Mandatory)] [string] $Exe,
@@ -17,9 +18,13 @@ param(
     # Текст для ввода после клика (формат SendKeys) и второй скриншот через $Out2DelayMs.
     [string] $TypeText = "",
     [string] $Out2 = "",
-    [int] $Out2DelayMs = 1500
+    [int] $Out2DelayMs = 1500,
+    [switch] $PrintWindow
 )
 $ErrorActionPreference = 'Stop'
+if ($PrintWindow -and ($ClickX -ge 0 -or $Clicks -or $Wheel -or $TypeText)) {
+    throw "-PrintWindow is capture-only. Run without it for mouse or keyboard input."
+}
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
@@ -30,6 +35,7 @@ public static class W {
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -57,20 +63,23 @@ public static class W {
 "@
 [W]::SetProcessDPIAware() | Out-Null
 $p = if ($FileArg) { Start-Process $Exe -ArgumentList "`"$FileArg`"" -PassThru } else { Start-Process $Exe -PassThru }
-function Assert-Foreground([IntPtr] $h) {
+function Assert-WindowOwner([IntPtr] $h) {
     [uint32] $owner = 0
     [W]::GetWindowThreadProcessId($h, [ref] $owner) | Out-Null
-    if ($owner -ne $p.Id -or [W]::GetForegroundWindow() -ne $h) {
+    if ($p.HasExited -or $owner -ne $p.Id) { throw "Markdowntown window is unavailable" }
+}
+
+function Assert-Foreground([IntPtr] $h) {
+    Assert-WindowOwner $h
+    if ([W]::GetForegroundWindow() -ne $h) {
         throw "Markdowntown window lost foreground"
     }
 }
 
 function Save-ClientScreenshot([IntPtr] $h, [string] $path) {
-    Assert-Foreground $h
+    Assert-WindowOwner $h
     $client = New-Object W+RECT
-    $origin = New-Object W+POINT
-    if (![W]::GetClientRect($h, [ref] $client) -or ![W]::ClientToScreen($h, [ref] $origin) -or
-        $client.R -le 0 -or $client.B -le 0) {
+    if (![W]::GetClientRect($h, [ref] $client) -or $client.R -le 0 -or $client.B -le 0) {
         throw "Markdowntown client area is unavailable"
     }
 
@@ -78,8 +87,22 @@ function Save-ClientScreenshot([IntPtr] $h, [string] $path) {
     try {
         $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
         try {
-            $graphics.CopyFromScreen($origin.X, $origin.Y, 0, 0, $bitmap.Size)
-            Assert-Foreground $h
+            if ($PrintWindow) {
+                $dc = $graphics.GetHdc()
+                try {
+                    # PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2)
+                    if (![W]::PrintWindow($h, $dc, 3)) { throw "PrintWindow failed" }
+                } finally {
+                    $graphics.ReleaseHdc($dc)
+                }
+                Assert-WindowOwner $h
+            } else {
+                $origin = New-Object W+POINT
+                if (![W]::ClientToScreen($h, [ref] $origin)) { throw "ClientToScreen failed" }
+                Assert-Foreground $h
+                $graphics.CopyFromScreen($origin.X, $origin.Y, 0, 0, $bitmap.Size)
+                Assert-Foreground $h
+            }
             $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
         } finally {
             $graphics.Dispose()
@@ -93,14 +116,18 @@ function Save-ClientScreenshot([IntPtr] $h, [string] $path) {
 try {
     $deadline = (Get-Date).AddSeconds(20)
     $hwnd = [IntPtr]::Zero
-    while ((Get-Date) -lt $deadline) {
-        $hwnd = [W]::Largest([uint32]$p.Id)
-        $r0 = New-Object W+RECT
-        if ($hwnd -ne [IntPtr]::Zero -and [W]::GetWindowRect($hwnd, [ref]$r0) -and ($r0.R - $r0.L) -gt 200) { break }
+    $r0 = New-Object W+RECT
+    while ((Get-Date) -lt $deadline -and !$p.HasExited) {
+        $candidate = [W]::Largest([uint32]$p.Id)
+        if ($candidate -ne [IntPtr]::Zero -and [W]::GetClientRect($candidate, [ref]$r0) -and
+            $r0.R -gt 200 -and $r0.B -gt 0) {
+            $hwnd = $candidate
+            break
+        }
         Start-Sleep -Milliseconds 200
     }
-    if ($hwnd -eq [IntPtr]::Zero) { throw "window not found" }
-    [W]::SetForegroundWindow($hwnd) | Out-Null
+    if ($hwnd -eq [IntPtr]::Zero) { throw "Markdowntown window not ready" }
+    if (!$PrintWindow) { [W]::SetForegroundWindow($hwnd) | Out-Null }
     Start-Sleep -Milliseconds $WaitMs
     $r = New-Object W+RECT
     if (![W]::GetWindowRect($hwnd, [ref] $r)) { throw "Markdowntown window is unavailable" }
