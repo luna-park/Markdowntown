@@ -1,0 +1,12 @@
+Noto Emoji (NotoEmoji.ttf)
+==========================
+
+Markdowntown embeds the unmodified monochrome variable font NotoEmoji[wght].ttf
+from Google Fonts for emoji sequences in the editor and preview.
+
+Copyright 2013 Google LLC
+Source: https://github.com/google/fonts/tree/main/ofl/notoemoji
+SHA-256: de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551
+
+The font is licensed under the SIL Open Font License, Version 1.1.
+See OFL.txt in this directory.

@@ -81,6 +81,15 @@ fn load(name: &str, file: &str) -> Option<(String, Arc<FontData>)> {
 pub fn install(ctx: &egui::Context, editor_font: Option<&str>) {
     let mut defs = FontDefinitions::default();
 
+    // egui выбирает шрифт по первому символу графемы. Встроенный Noto Emoji
+    // уже содержит этот символ, но не все лигатуры для последовательностей с ZWJ.
+    defs.font_data.insert(
+        "NotoEmoji-Regular".to_owned(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/NotoEmoji.ttf"
+        ))),
+    );
+
     // После встроенных шрифтов, до Segoe UI. При одинаковом кегле
     // ширина ячейки Hack равна 1233/2048 em, Consolas - 1126/2048 em.
     // Отдельное имя сохраняет обычный размер при выборе Consolas в редакторе.
@@ -215,5 +224,56 @@ fn installed_script_fonts_cover_editor_and_preview() {
                 );
             });
         }
+    }
+}
+
+#[test]
+fn emoji_sequences_in_editor_and_preview() {
+    let ctx = egui::Context::default();
+    install(&ctx, None);
+    ctx.run_ui(Default::default(), |_| {})
+        .textures_delta
+        .clear();
+    for family in [
+        editor_family(),
+        FontFamily::Proportional,
+        FontFamily::Monospace,
+        FontFamily::Name(HEADING_FAMILY.into()),
+    ] {
+        let font = egui::FontId::new(16.0, family);
+        ctx.fonts_mut(|fonts| {
+            let mut layout =
+                |s: &str| fonts.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE);
+            let replacement = layout("\u{10ffff}").rows[0].glyphs[0].uv_rect.min;
+            for s in [
+                "👨‍👩‍👧‍👦",
+                "🏳️‍🌈",
+                "👩‍💻",
+                "👩🏽‍💻",
+                "🧑‍💻",
+                "👨‍🚀",
+                "🐻‍❄️",
+                "🏴‍☠️",
+                "🇷🇺",
+                "🇺🇸",
+                "👍🏽",
+            ] {
+                let line = layout(s);
+                let glyphs = &line.rows[0].glyphs;
+                // egui сохраняет позиции курсора нулевыми продолжениями лигатуры.
+                assert_eq!(glyphs.len(), s.chars().count(), "{s} in {font:?}");
+                assert_eq!(
+                    glyphs.iter().filter(|g| g.advance_width > 0.0).count(),
+                    1,
+                    "{s} in {font:?}"
+                );
+                let pos = glyphs[0].uv_rect.min;
+                assert_ne!(pos, replacement, "{s} in {font:?}");
+                if s.contains('\u{200d}') {
+                    let base = layout(&s.chars().next().unwrap().to_string());
+                    assert_ne!(pos, base.rows[0].glyphs[0].uv_rect.min, "{s} in {font:?}");
+                }
+            }
+        });
     }
 }
