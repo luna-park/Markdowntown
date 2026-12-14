@@ -19,10 +19,15 @@ const HEADING_FAMILY: &str = "heading";
 /// вшито в exe — в Windows его нет. Лицензия — `licenses/ubuntu-font/`.
 const HEADING_FONT: &[u8] = include_bytes!("../assets/fonts/Ubuntu-Bold.ttf");
 
-/// Запасные шрифты для символов и эмодзи (↑ ↓ ✓ → и т.п.).
+/// Запасные шрифты для символов, эмодзи и письменностей вне встроенного набора.
 const FALLBACK_FILES: &[(&str, &str)] = &[
     ("Segoe UI Symbol", "seguisym.ttf"),
     ("Segoe UI Emoji", "seguiemj.ttf"),
+    // В Symbol и Emoji нет ряда знаков валют, включая ₽ и ₿.
+    ("Segoe UI", "segoeui.ttf"),
+    ("Malgun Gothic", "malgun.ttf"),
+    ("Nirmala UI", "Nirmala.ttc"),
+    ("Leelawadee UI", "leelawui.ttf"),
 ];
 
 /// Моноширинные шрифты, которые можно выбрать для редактора (название, файл).
@@ -76,6 +81,18 @@ fn load(name: &str, file: &str) -> Option<(String, Arc<FontData>)> {
 pub fn install(ctx: &egui::Context, editor_font: Option<&str>) {
     let mut defs = FontDefinitions::default();
 
+    // После встроенных шрифтов, до Segoe UI. При одинаковом кегле
+    // ширина ячейки Hack равна 1233/2048 em, Consolas - 1126/2048 em.
+    // Отдельное имя сохраняет обычный размер при выборе Consolas в редакторе.
+    if let Some((name, mut data)) = load("Consolas for Hack", "consola.ttf") {
+        Arc::make_mut(&mut data).tweak.scale = 1233.0 / 1126.0;
+        defs.font_data.insert(name.clone(), data);
+        defs.families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push(name);
+    }
+
     let fallbacks: Vec<String> = FALLBACK_FILES
         .iter()
         .filter_map(|(name, file)| load(name, file))
@@ -115,4 +132,88 @@ pub fn install(ctx: &egui::Context, editor_font: Option<&str>) {
         .insert(FontFamily::Name(HEADING_FAMILY.into()), heading);
 
     ctx.set_fonts(defs);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn currency_symbols_in_editor_and_preview() {
+    let ctx = egui::Context::default();
+    install(&ctx, None);
+    ctx.run_ui(Default::default(), |_| {})
+        .textures_delta
+        .clear();
+
+    // В egui 0.36 has_glyph даёт ложный отказ для символов из того же
+    // шрифта, что и знак замены. Сравниваем позиции в атласе после раскладки.
+    for family in [
+        editor_family(),
+        FontFamily::Monospace,
+        FontFamily::Proportional,
+        FontFamily::Name(HEADING_FAMILY.into()),
+    ] {
+        let font = egui::FontId::new(16.0, family);
+        ctx.fonts_mut(|fonts| {
+            let mut glyph = |c: char| {
+                fonts
+                    .layout_no_wrap(c.to_string(), font.clone(), egui::Color32::WHITE)
+                    .rows[0]
+                    .glyphs[0]
+            };
+            let replacement = glyph('\u{10ffff}').uv_rect.min;
+            let cell = glyph('A').advance_width;
+            let mut seen = std::collections::HashSet::new();
+            for c in "₽$€£¥₿₴฿₩₸₺₾¢¤".chars() {
+                let g = glyph(c);
+                assert_ne!(g.uv_rect.min, replacement, "missing {c} in {font:?}");
+                assert!(
+                    seen.insert(g.uv_rect.min),
+                    "duplicate glyph for {c} in {font:?}"
+                );
+                if font.family == editor_family() || font.family == FontFamily::Monospace {
+                    assert!(
+                        (g.advance_width - cell).abs() < 0.001,
+                        "{c} in {font:?}: {} vs {cell}",
+                        g.advance_width
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn installed_script_fonts_cover_editor_and_preview() {
+    let ctx = egui::Context::default();
+    install(&ctx, None);
+    ctx.run_ui(Default::default(), |_| {})
+        .textures_delta
+        .clear();
+    for (file, sample) in [
+        ("malgun.ttf", "中文日本語かなカナ한국어"),
+        ("Nirmala.ttc", "हिन्दी"),
+        ("leelawui.ttf", "ไทย"),
+    ] {
+        if !fonts_dir().unwrap().join(file).is_file() {
+            continue;
+        }
+        for family in [editor_family(), FontFamily::Proportional] {
+            let font = egui::FontId::new(16.0, family);
+            ctx.fonts_mut(|fonts| {
+                let mut layout = |s: &str| {
+                    fonts.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE)
+                };
+                let replacement = layout("\u{10ffff}").rows[0].glyphs[0].uv_rect.min;
+                let line = layout(sample);
+                assert!(!line.rows[0].glyphs.is_empty());
+                assert!(
+                    line.rows[0]
+                        .glyphs
+                        .iter()
+                        .all(|g| g.uv_rect.min != replacement),
+                    "{sample} in {font:?}"
+                );
+            });
+        }
+    }
 }
