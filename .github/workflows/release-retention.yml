@@ -1,0 +1,17 @@
+# Managed by github-release
+name: Release retention
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  retain:
+    if: github.repository == 'luna-park/Markdowntown' && (github.event_name == 'workflow_dispatch' || (!github.event.release.prerelease && !github.event.release.draft))
+    uses: luna-park/github-actions/.github/workflows/release-retention.yml@c47bbe1d0a69fab4592e4a293cf9ef8fcca5088f
+    with:
+      profile: markdowntown
+      keep: 2
