@@ -49,8 +49,22 @@ cargo fmt             # форматирование
    `docs/releases/vX.Y.Z.md` (по-английски, как прошлые).
 2. `.\package.ps1`; распаковать `dist\Markdowntown-X.Y.Z-windows-x64.zip`, запустить exe.
 3. Коммит «Release X.Y.Z: …», тег `git tag -a vX.Y.Z -m "Markdowntown X.Y.Z"`, push ветки и тега.
-4. Релиз на GitHub (`gh`, вход — `gh auth login`):
-   `gh release create vX.Y.Z dist\Markdowntown-X.Y.Z-windows-x64.zip --title "Markdowntown X.Y.Z" --notes-file docs\releases\vX.Y.Z.md --latest`
+4. Для проверки перед автоматической очисткой приложи ZIP и контрольную сумму.
+   В PowerShell подставь версию вместо X.Y.Z и убедись, что файл суммы ещё не существует.
+
+   ```powershell
+   $zip = Get-Item -LiteralPath 'dist\Markdowntown-X.Y.Z-windows-x64.zip'
+   $sum = $zip.FullName + '.sha256'
+   if (Test-Path -LiteralPath $sum) { throw 'Проверь существующую сумму' }
+   $hash = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash
+   "$hash  $($zip.Name)" | Set-Content -LiteralPath $sum -Encoding ascii
+   gh release create vX.Y.Z $zip.FullName $sum --verify-tag --draft --title "Markdowntown X.Y.Z" --notes-file docs\releases\vX.Y.Z.md
+   ```
+
+5. Сверь файлы и SHA-256 в черновике. После успешной проверки опубликуй через
+   `gh release edit vX.Y.Z --draft=false --latest`. Проверь [Release retention](.github/workflows/release-retention.yml).
+   После проверки пакета остаются два последних стабильных релиза. Теги сохраняются.
+   Ручной запуск этой задачи в Actions только показывает план.
 
 Журнал — `data\markdowntown.log` рядом с exe (для `cargo run` — `target\debug\data\`),
 перезаписывается при каждом запуске; уровень — `RUST_LOG`.
