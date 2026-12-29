@@ -162,7 +162,7 @@ impl Editor {
             crate::fonts::editor_family(),
         );
         let palette = Palette::from_visuals(ui.visuals());
-        let line_count = doc.text.bytes().filter(|&b| b == b'\n').count() + 1;
+        let line_count = doc.text().bytes().filter(|&b| b == b'\n').count() + 1;
         let digit_width = ctx.fonts_mut(|f| f.glyph_width(&font, '0'));
         let gutter_width = digit_width * line_count.to_string().len().max(2) as f32 + 12.0;
 
@@ -215,15 +215,19 @@ impl Editor {
                 );
                 // Место под подложку текущей строки — до текста, чтобы она была под ним.
                 let line_bg = ui.painter().add(egui::Shape::Noop);
-                let output = egui::TextEdit::multiline(&mut doc.text)
-                    .id(text_id)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(40)
-                    .frame(egui::Frame::NONE)
-                    .layouter(&mut layouter)
-                    .show(ui);
-                let current = current_line(&output, &doc.text);
+                let output = doc.edit(|text| {
+                    let output = egui::TextEdit::multiline(text)
+                        .id(text_id)
+                        .code_editor()
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(40)
+                        .frame(egui::Frame::NONE)
+                        .layouter(&mut layouter)
+                        .show(ui);
+                    let changed = output.response.response.changed();
+                    (output, changed)
+                });
+                let current = current_line(&output, doc.text());
                 if let Some((_, rows)) = current {
                     let rect =
                         egui::Rect::from_x_y_ranges(gutter.left()..=ui.max_rect().right(), rows);
@@ -245,9 +249,6 @@ impl Editor {
             state.store(&ctx, text_id);
         }
 
-        if output.response.response.changed() {
-            doc.mark_edited();
-        }
         self.has_focus = output.response.response.has_focus();
 
         let viewport = scroll_output.inner_rect.height();
@@ -277,14 +278,14 @@ impl Editor {
 
         if let Some(byte) = self.jump.take() {
             // Небольшой зазор сверху, чтобы заголовок не прилипал к краю.
-            let y = geometry.offset_for_byte(&doc.text, byte) - 8.0;
+            let y = geometry.offset_for_byte(doc.text(), byte) - 8.0;
             self.pending_offset = Some(y.max(0.0));
             ctx.request_repaint();
         }
 
         // Показать совпадение поиска: если не видно — прокрутить к нему.
         if let Some(byte) = self.reveal.take() {
-            let y = geometry.offset_for_byte(&doc.text, byte);
+            let y = geometry.offset_for_byte(doc.text(), byte);
             if y < geometry.offset || y > geometry.offset + viewport - 40.0 {
                 self.pending_offset = Some((y - viewport / 3.0).max(0.0));
                 ctx.request_repaint();
@@ -297,7 +298,7 @@ impl Editor {
     pub fn cursor_status(&mut self, ctx: &egui::Context, doc: &Document) -> Option<CursorStatus> {
         let state = TextEditState::load(ctx, self.text_id)?;
         let range = state.cursor.char_range()?;
-        let text = &doc.text;
+        let text = doc.text();
         let (line, column) = stats::line_col(text, char_to_byte(text, range.primary.index.0));
         let sel = selection(ctx, self.text_id, text)?;
         let selected = (!sel.is_empty()).then(|| {
@@ -341,11 +342,11 @@ impl Editor {
             self.search.replace = open_replace;
             self.search.focus_query = true;
             // Однострочное выделение в редакторе становится запросом.
-            if let Some(sel) = selection(ctx, text_id, &doc.text)
+            if let Some(sel) = selection(ctx, text_id, doc.text())
                 && !sel.is_empty()
-                && !doc.text[sel.clone()].contains('\n')
+                && !doc.text()[sel.clone()].contains('\n')
             {
-                self.search.query = doc.text[sel].to_owned();
+                self.search.query = doc.text()[sel].to_owned();
             }
         }
     }
@@ -467,7 +468,7 @@ impl Editor {
             .as_ref()
             .is_none_or(|(_, q, c)| *q != s.query || *c != s.case_sensitive);
         let previous_start = s.current.and_then(|i| s.matches.get(i)).map(|m| m.start);
-        s.matches = search::find_all(&doc.text, &s.query, s.case_sensitive);
+        s.matches = search::find_all(doc.text(), &s.query, s.case_sensitive);
         s.generation += 1;
         s.computed_for = Some(key);
 
@@ -527,14 +528,14 @@ impl Editor {
 
     fn replace_all(&mut self, ctx: &egui::Context, doc: &mut Document, text_id: Id) {
         let new_text =
-            search::replace_all(&doc.text, &self.search.matches, &self.search.replacement);
+            search::replace_all(doc.text(), &self.search.matches, &self.search.replacement);
         // Одна правка на весь текст — отменяется одним Ctrl+Z.
         apply_edit(
             ctx,
             text_id,
             doc,
             Edit {
-                range: 0..doc.text.len(),
+                range: 0..doc.text().len(),
                 replacement: new_text,
                 selection: 0..0,
             },
@@ -550,7 +551,7 @@ impl Editor {
         doc: &mut Document,
         text_id: Id,
     ) {
-        let Some(sel) = selection(ctx, text_id, &doc.text) else {
+        let Some(sel) = selection(ctx, text_id, doc.text()) else {
             return;
         };
         let has_selection = !sel.is_empty();
@@ -561,11 +562,11 @@ impl Editor {
                     .clicked()
             };
             if item(ui, has_selection, tr!("Cut", "Вырезать"), "Ctrl+X") {
-                ctx.copy_text(doc.text[sel.clone()].to_owned());
+                ctx.copy_text(doc.text()[sel.clone()].to_owned());
                 edit = Some(commands::delete_selection(sel.clone()));
             }
             if item(ui, has_selection, tr!("Copy", "Копировать"), "Ctrl+C") {
-                ctx.copy_text(doc.text[sel.clone()].to_owned());
+                ctx.copy_text(doc.text()[sel.clone()].to_owned());
             }
             if item(ui, true, tr!("Paste", "Вставить"), "Ctrl+V") {
                 // Вставку выполняет `TextEdit` — ему нужен фокус, а клик по меню его забрал.
@@ -577,16 +578,16 @@ impl Editor {
             }
             ui.separator();
             if item(ui, true, tr!("Bold", "Жирный"), "Ctrl+B") {
-                edit = Some(commands::toggle_wrap(&doc.text, sel.clone(), "**"));
+                edit = Some(commands::toggle_wrap(doc.text(), sel.clone(), "**"));
             }
             if item(ui, true, tr!("Italic", "Курсив"), "Ctrl+I") {
-                edit = Some(commands::toggle_wrap(&doc.text, sel.clone(), "*"));
+                edit = Some(commands::toggle_wrap(doc.text(), sel.clone(), "*"));
             }
             if item(ui, true, tr!("Code", "Код"), "Ctrl+E") {
-                edit = Some(commands::toggle_wrap(&doc.text, sel.clone(), "`"));
+                edit = Some(commands::toggle_wrap(doc.text(), sel.clone(), "`"));
             }
             if item(ui, true, tr!("Link", "Ссылка"), "Ctrl+K") {
-                edit = Some(commands::insert_link(&doc.text, sel.clone()));
+                edit = Some(commands::insert_link(doc.text(), sel.clone()));
             }
             ui.separator();
             if item(
@@ -595,7 +596,7 @@ impl Editor {
                 tr!("Duplicate Lines", "Дублировать строки"),
                 "Ctrl+Shift+D",
             ) {
-                edit = Some(lines::duplicate_lines(&doc.text, sel.clone()));
+                edit = Some(lines::duplicate_lines(doc.text(), sel.clone()));
             }
             if item(
                 ui,
@@ -603,12 +604,12 @@ impl Editor {
                 tr!("Delete Lines", "Удалить строки"),
                 "Ctrl+Shift+K",
             ) {
-                edit = Some(lines::delete_lines(&doc.text, sel.clone()));
+                edit = Some(lines::delete_lines(doc.text(), sel.clone()));
             }
             ui.separator();
             if item(ui, true, tr!("Select All", "Выделить всё"), "Ctrl+A") {
                 let mut state = TextEditState::load(ctx, text_id).unwrap_or_default();
-                let end = CCursor::new(doc.text.chars().count());
+                let end = CCursor::new(doc.text().chars().count());
                 state
                     .cursor
                     .set_char_range(Some(CCursorRange::two(CCursor::new(0), end)));
@@ -625,7 +626,7 @@ impl Editor {
     /// Горячие клавиши форматирования, команды над строками и Enter в списках.
     /// Обрабатываются до `TextEdit`, чтобы он не получил эти нажатия.
     fn handle_editing_keys(&mut self, ctx: &egui::Context, doc: &mut Document, text_id: Id) {
-        let Some(sel) = selection(ctx, text_id, &doc.text) else {
+        let Some(sel) = selection(ctx, text_id, doc.text()) else {
             return;
         };
         let shortcut = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
@@ -633,7 +634,7 @@ impl Editor {
             |key| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, key);
         let alt = |key| KeyboardShortcut::new(Modifiers::ALT, key);
         let consume = |s: KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(&s));
-        let text = doc.text.as_str();
+        let text = doc.text();
 
         // Ctrl+Shift+… — раньше Ctrl+…: egui сопоставляет сочетания без учёта лишнего Shift.
         // Ctrl+0 (обычная строка вместо заголовка) не занимаем — это сброс масштаба;
@@ -667,17 +668,17 @@ impl Editor {
             }
             edit
         } else if consume(shortcut(Key::B)) {
-            Some(commands::toggle_wrap(&doc.text, sel, "**"))
+            Some(commands::toggle_wrap(doc.text(), sel, "**"))
         } else if consume(shortcut(Key::I)) {
-            Some(commands::toggle_wrap(&doc.text, sel, "*"))
+            Some(commands::toggle_wrap(doc.text(), sel, "*"))
         } else if consume(shortcut(Key::E)) {
-            Some(commands::toggle_wrap(&doc.text, sel, "`"))
+            Some(commands::toggle_wrap(doc.text(), sel, "`"))
         } else if consume(shortcut(Key::K)) {
-            Some(commands::insert_link(&doc.text, sel))
+            Some(commands::insert_link(doc.text(), sel))
         } else if sel.is_empty()
             && ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none())
         {
-            commands::continue_list(&doc.text, sel.start).inspect(|_| {
+            commands::continue_list(doc.text(), sel.start).inspect(|_| {
                 ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
             })
         } else {
@@ -720,14 +721,13 @@ fn apply_edit(ctx: &egui::Context, text_id: Id, doc: &mut Document, edit: Edit) 
         .char_range()
         .unwrap_or_else(|| CCursorRange::one(CCursor::new(0)));
     let mut undoer = state.undoer();
-    undoer.add_undo(&(old_range, doc.text.clone()));
+    undoer.add_undo(&(old_range, doc.text().to_owned()));
     state.set_undoer(undoer);
 
-    edit.apply(&mut doc.text);
-    doc.mark_edited();
+    doc.edit(|text| (edit.apply(text), true));
 
-    let start = CCursor::new(byte_to_char(&doc.text, edit.selection.start));
-    let end = CCursor::new(byte_to_char(&doc.text, edit.selection.end));
+    let start = CCursor::new(byte_to_char(doc.text(), edit.selection.start));
+    let end = CCursor::new(byte_to_char(doc.text(), edit.selection.end));
     state
         .cursor
         .set_char_range(Some(CCursorRange::two(start, end)));
@@ -951,7 +951,7 @@ mod tests {
         };
 
         let mut old = Editor::for_tab(1);
-        old.jump_to(&ctx, &doc.text, 50);
+        old.jump_to(&ctx, doc.text(), 50);
         frame(&mut old, &mut doc);
         assert!(cursor(&old).is_some());
         // Фокус в память не сохраняется — как после перезапуска.
@@ -996,28 +996,28 @@ mod tests {
         let ctrl_shift = Modifiers::COMMAND | Modifiers::SHIFT;
 
         // Курсор в конце «- b», фокус — в редакторе.
-        editor.jump_to(&ctx, &doc.text, 5);
+        editor.jump_to(&ctx, doc.text(), 5);
         press(&mut editor, &mut doc, Key::F24, Modifiers::NONE);
 
         press(&mut editor, &mut doc, Key::Tab, Modifiers::NONE);
-        assert_eq!(doc.text, "a\n  - b\nc");
+        assert_eq!(doc.text(), "a\n  - b\nc");
         press(&mut editor, &mut doc, Key::Tab, Modifiers::SHIFT);
-        assert_eq!(doc.text, "a\n- b\nc");
+        assert_eq!(doc.text(), "a\n- b\nc");
         press(&mut editor, &mut doc, Key::Enter, Modifiers::COMMAND);
-        assert_eq!(doc.text, "a\n- [ ] b\nc");
+        assert_eq!(doc.text(), "a\n- [ ] b\nc");
         press(&mut editor, &mut doc, Key::ArrowDown, Modifiers::ALT);
-        assert_eq!(doc.text, "a\nc\n- [ ] b");
+        assert_eq!(doc.text(), "a\nc\n- [ ] b");
         press(&mut editor, &mut doc, Key::ArrowUp, Modifiers::ALT);
-        assert_eq!(doc.text, "a\n- [ ] b\nc");
+        assert_eq!(doc.text(), "a\n- [ ] b\nc");
         press(&mut editor, &mut doc, Key::D, ctrl_shift);
-        assert_eq!(doc.text, "a\n- [ ] b\n- [ ] b\nc");
+        assert_eq!(doc.text(), "a\n- [ ] b\n- [ ] b\nc");
         press(&mut editor, &mut doc, Key::K, ctrl_shift);
-        assert_eq!(doc.text, "a\n- [ ] b\nc");
+        assert_eq!(doc.text(), "a\n- [ ] b\nc");
         // Курсор — на строке, вставшей на место удалённой копии.
         press(&mut editor, &mut doc, Key::Num3, Modifiers::COMMAND);
-        assert_eq!(doc.text, "a\n- [ ] b\n### c");
+        assert_eq!(doc.text(), "a\n- [ ] b\n### c");
         // Отмена — по шагу на команду.
         press(&mut editor, &mut doc, Key::Z, Modifiers::COMMAND);
-        assert_eq!(doc.text, "a\n- [ ] b\nc");
+        assert_eq!(doc.text(), "a\n- [ ] b\nc");
     }
 }

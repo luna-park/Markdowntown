@@ -1,3 +1,6 @@
+mod closing;
+use closing::{AfterClose, Decision};
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -190,9 +193,10 @@ enum Action {
 
 enum Dialog {
     /// Несохранённые правки в активной вкладке перед действием.
-    Unsaved(Action),
+    Unsaved(u64, AfterClose),
     /// Файл активной вкладки изменён другой программой, а в ней есть свои правки.
-    ExternalChange,
+    ExternalChange(u64),
+    WaitForExport,
     /// Найден черновик после аварийного завершения.
     Recover(Draft),
     /// Help → About: название, версия, автор, ссылка на релизы.
@@ -243,8 +247,7 @@ pub struct MarkdowntownApp {
     recovered: Vec<Draft>,
     /// Закрытие окна подтверждено — больше не перехватывать.
     allow_close: bool,
-    /// Идёт выход: по очереди спрашиваем про каждую вкладку с правками.
-    exiting: bool,
+    pending_open: Vec<PathBuf>,
     /// Вкладки, правки которых при выходе решили не сохранять.
     exit_discarded: Vec<u64>,
     /// Заголовок окна, уже отправленный в окно. Каждая команда окна — это ещё и запрос
@@ -255,7 +258,7 @@ pub struct MarkdowntownApp {
 
     drafts: Option<Drafts>,
     /// Идущий экспорт в HTML: итог (сообщение для статуса) придёт из фонового потока.
-    export: Option<mpsc::Receiver<Message>>,
+    export: Option<mpsc::Receiver<Result<Message, Message>>>,
     /// Файлы, открытые из Проводника, пока программа уже запущена.
     inbox: Inbox,
     /// Ссылка под курсором в превью (адрес) и куда она ведёт — для строки статуса.
@@ -289,6 +292,16 @@ impl MarkdowntownApp {
         ctx.set_theme(settings.theme.preference());
         fonts::install(ctx, settings.editor_font.as_deref());
 
+        Self::start(ctx, settings, data_dir, files, inbox)
+    }
+
+    fn start(
+        ctx: &egui::Context,
+        settings: Settings,
+        data_dir: Option<PathBuf>,
+        files: &[PathBuf],
+        inbox: Inbox,
+    ) -> Self {
         let drafts = data_dir.as_deref().map(Drafts::new);
         let recovered = drafts.as_ref().map(Drafts::list).unwrap_or_default();
 
@@ -305,7 +318,7 @@ impl MarkdowntownApp {
             dialog: None,
             recovered,
             allow_close: false,
-            exiting: false,
+            pending_open: Vec::new(),
             exit_discarded: Vec::new(),
             window_title: String::new(),
             tab_bar_revealed: None,
@@ -462,73 +475,10 @@ impl MarkdowntownApp {
                     self.open_path(&path);
                 }
             }
+            Action::Open(Some(path)) if self.dialog.is_some() => self.pending_open.push(path),
             Action::Open(Some(path)) => self.open_path(&path),
-            Action::Close(mut ids) => {
-                // Без правок — закрыть сразу; с правками — спросить про первую,
-                // остальные ждут ответа (Cancel оставляет их открытыми).
-                ids.retain(|&id| self.index_of(id).is_some());
-                let (dirty, clean): (Vec<u64>, Vec<u64>) = ids.into_iter().partition(|&id| {
-                    self.index_of(id)
-                        .is_some_and(|i| self.tabs[i].doc.is_dirty())
-                });
-                for id in clean {
-                    self.close_tab(id);
-                }
-                if let Some(index) = dirty.first().and_then(|&id| self.index_of(id)) {
-                    self.activate(index);
-                    self.dialog = Some(Dialog::Unsaved(Action::Close(dirty)));
-                }
-            }
+            Action::Close(ids) => self.request_close(ids),
             Action::Exit => self.continue_exit(),
-        }
-    }
-
-    /// Выход: спросить про следующую вкладку с правками или закрыть окно.
-    fn continue_exit(&mut self) {
-        self.exiting = true;
-        let next = self
-            .tabs
-            .iter()
-            .position(|t| t.doc.is_dirty() && !self.exit_discarded.contains(&t.id));
-        if let Some(index) = next {
-            self.activate(index);
-            self.dialog = Some(Dialog::Unsaved(Action::Exit));
-            return;
-        }
-        if let Some(drafts) = &self.drafts {
-            for tab in &mut self.tabs {
-                tab.discard_draft(drafts);
-            }
-        }
-        self.allow_close = true;
-    }
-
-    fn cancel_exit(&mut self) {
-        self.exiting = false;
-        self.exit_discarded.clear();
-    }
-
-    /// Вопрос о несохранённых правках решён: `saved` — сохранили, иначе отбросили.
-    fn resolve_unsaved(&mut self, action: Action, saved: bool) {
-        match action {
-            Action::Close(ids) => {
-                // Первая в списке — та, о которой спрашивали; дальше — остальные.
-                if let Some((&id, rest)) = ids.split_first() {
-                    self.close_tab(id);
-                    self.request(Action::Close(rest.to_vec()));
-                }
-            }
-            Action::Exit => {
-                if !saved {
-                    let id = self.tab().id;
-                    if let Some(drafts) = &self.drafts {
-                        self.tabs[self.active].discard_draft(drafts);
-                    }
-                    self.exit_discarded.push(id);
-                }
-                self.continue_exit();
-            }
-            other => self.request(other),
         }
     }
 
@@ -598,7 +548,10 @@ impl MarkdowntownApp {
                 msg!("Saved {}", "Сохранён {}", path.display())
             }
             (Ok(()), None) => msg!("Saved", "Сохранено"),
-            (Err(e), _) => msg!("Cannot save: {e}", "Не удалось сохранить: {e}"),
+            (Err(e), _) => {
+                self.tab_mut().check_disk_soon();
+                msg!("Cannot save: {e}", "Не удалось сохранить: {e}")
+            }
         };
         self.set_status(status);
     }
@@ -624,12 +577,17 @@ impl MarkdowntownApp {
             return;
         };
 
+        self.start_export(path, stem);
+    }
+
+    fn start_export(&mut self, path: PathBuf, stem: String) {
+        let doc = &self.tab().doc;
         let theme = match self.settings.theme {
             Theme::System => crate::export::PageTheme::Auto,
             Theme::Light => crate::export::PageTheme::Light,
             Theme::Dark => crate::export::PageTheme::Dark,
         };
-        let text = doc.text.clone();
+        let text = doc.text().to_owned();
         let base_dir = doc.base_dir().map(Path::to_owned);
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -638,8 +596,8 @@ impl MarkdowntownApp {
                 let renderer = crate::diagram::MermanRenderer::new();
                 let out =
                     crate::export::to_html(&text, base_dir.as_deref(), &stem, theme, &renderer);
-                let message = match crate::document::write_atomic(&path, out.html.as_bytes()) {
-                    Ok(()) => match out.warnings() {
+                let message = crate::document::write_atomic(&path, out.html.as_bytes())
+                    .map(|()| match out.warnings() {
                         Some(w) => Message {
                             english: format!("Exported to {} ({})", path.display(), w.english),
                             text: trf!(
@@ -650,13 +608,14 @@ impl MarkdowntownApp {
                             ),
                         },
                         None => msg!("Exported to {}", "Экспортировано в {}", path.display()),
-                    },
-                    Err(e) => msg!(
-                        "Cannot export to {}: {e}",
-                        "Не удалось экспортировать в {}: {e}",
-                        path.display()
-                    ),
-                };
+                    })
+                    .map_err(|e| {
+                        msg!(
+                            "Cannot export to {}: {e}",
+                            "Не удалось экспортировать в {}: {e}",
+                            path.display()
+                        )
+                    });
                 let _ = tx.send(message);
             });
         match spawned {
@@ -673,20 +632,30 @@ impl MarkdowntownApp {
         let Some(rx) = &self.export else {
             return;
         };
-        match rx.try_recv() {
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err(msg!(
+                "Cannot export: internal error (see log)",
+                "Не удалось экспортировать: внутренняя ошибка (см. журнал)"
+            )),
+        };
+        self.export = None;
+        let exit = matches!(self.dialog, Some(Dialog::WaitForExport));
+        if exit {
+            self.dialog = None;
+        }
+        match result {
             Ok(message) => {
-                self.export = None;
                 self.set_status(message);
+                if exit {
+                    self.continue_exit();
+                }
             }
-            Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                // Поток завершился без ответа — паника, она уже в журнале.
-                self.export = None;
-                self.set_status(msg!(
-                    "Cannot export: internal error (see log)",
-                    "Не удалось экспортировать: внутренняя ошибка (см. журнал)"
-                ));
-            }
+            Err(message) => self.set_status(message),
         }
     }
 
@@ -729,7 +698,7 @@ impl MarkdowntownApp {
         match self.tab_mut().check_disk(ctx) {
             None => {}
             Some(DiskEvent::Status(message)) => self.set_status(message),
-            Some(DiskEvent::Conflict) => self.dialog = Some(Dialog::ExternalChange),
+            Some(DiskEvent::Conflict) => self.dialog = Some(Dialog::ExternalChange(self.tab().id)),
         }
     }
 
@@ -744,13 +713,32 @@ impl MarkdowntownApp {
         let Some(dialog) = self.dialog.take() else {
             return;
         };
+        // Ответ относится к исходной вкладке даже при программном переключении.
+        if let Dialog::Unsaved(id, _) | Dialog::ExternalChange(id) = &dialog {
+            let Some(index) = self.index_of(*id) else {
+                self.cancel_exit();
+                return;
+            };
+            if index != self.active {
+                self.activate(index);
+            }
+        }
         let name = self.tab().doc.display_name();
         let mut keep_open = true;
 
         let response = egui::Modal::new(egui::Id::new("dialog")).show(ctx, |ui| {
             ui.set_max_width(420.0);
             match &dialog {
-                Dialog::Unsaved(action) => {
+                Dialog::WaitForExport => {
+                    ui.label(tr!(
+                        "Waiting for HTML export before closing",
+                        "Ожидание экспорта HTML перед выходом"
+                    ));
+                    if ui.button(tr!("Cancel exit", "Отменить выход")).clicked() {
+                        keep_open = false;
+                    }
+                }
+                Dialog::Unsaved(id, action) => {
                     ui.heading(tr!("Unsaved changes", "Несохранённые изменения"));
                     ui.label(trf!(
                         "Save changes to “{name}” before closing?",
@@ -759,28 +747,20 @@ impl MarkdowntownApp {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button(tr!("Save", "Сохранить")).clicked() {
-                            self.save(false);
-                            // Сохранение отменили в диалоге выбора файла — остаёмся.
-                            if !self.tab().doc.is_dirty() {
-                                self.resolve_unsaved(action.clone(), true);
-                            } else if matches!(action, Action::Exit) {
-                                self.cancel_exit();
-                            }
+                            self.answer_close(*id, action.clone(), Decision::Save);
                             keep_open = false;
                         }
                         if ui.button(tr!("Don't Save", "Не сохранять")).clicked() {
-                            self.resolve_unsaved(action.clone(), false);
+                            self.answer_close(*id, action.clone(), Decision::Discard);
                             keep_open = false;
                         }
                         if ui.button(tr!("Cancel", "Отмена")).clicked() {
-                            if matches!(action, Action::Exit) {
-                                self.cancel_exit();
-                            }
+                            self.answer_close(*id, action.clone(), Decision::Cancel);
                             keep_open = false;
                         }
                     });
                 }
-                Dialog::ExternalChange => {
+                Dialog::ExternalChange(_) => {
                     ui.heading(tr!("File changed on disk", "Файл изменён на диске"));
                     ui.label(trf!(
                         "“{name}” was changed by another program, and you have unsaved changes.",
@@ -889,12 +869,8 @@ impl MarkdowntownApp {
         let dismissed = response.should_close() && keep_open;
         if keep_open && !dismissed {
             self.dialog = Some(dialog);
-        } else if dismissed {
-            match dialog {
-                Dialog::ExternalChange => self.tab_mut().doc.accept_disk_state(),
-                Dialog::Unsaved(Action::Exit) => self.cancel_exit(),
-                _ => {}
-            }
+        } else if dismissed && matches!(dialog, Dialog::Unsaved(_, AfterClose::Exit)) {
+            self.cancel_exit();
         }
     }
 
@@ -990,6 +966,11 @@ impl MarkdowntownApp {
     /// Файлы, открытые из Проводника при запущенной программе, — вкладками в этом окне
     /// (окно на передний план выводит `single_instance`).
     fn handle_inbox(&mut self) {
+        if self.dialog.is_none() {
+            for path in std::mem::take(&mut self.pending_open) {
+                self.open_path(&path);
+            }
+        }
         while let Some(files) = self.inbox.try_recv() {
             for path in files {
                 self.request(Action::Open(Some(path)));
@@ -1326,7 +1307,7 @@ impl MarkdowntownApp {
         i18n::set_language(language);
         log::info!("interface language: {language:?}");
         for i in 0..self.tabs.len() {
-            if self.tabs[i].is_pristine() && self.tabs[i].doc.text == welcome(before) {
+            if self.tabs[i].is_pristine() && self.tabs[i].doc.text() == welcome(before) {
                 let id = self.new_tab_id();
                 self.tabs[i] = Tab::new(id, Document::new_untitled(welcome(language)));
             }
@@ -1457,7 +1438,7 @@ impl MarkdowntownApp {
         }
         let base = self.tab().doc.base_dir().map(Path::to_owned);
         self.link_hover = url.map(|url| {
-            let description = links::describe(&url, base.as_deref(), &self.tab().doc.text);
+            let description = links::describe(&url, base.as_deref(), self.tab().doc.text());
             (url, description)
         });
         ctx.request_repaint();
@@ -1511,7 +1492,7 @@ impl MarkdowntownApp {
         let Some((input, opened)) = &mut self.goto_line else {
             return;
         };
-        let lines = editor::stats::line_count(&self.tabs[self.active].doc.text);
+        let lines = editor::stats::line_count(self.tabs[self.active].doc.text());
         let line = input.trim().parse::<usize>().ok().filter(|&n| n >= 1);
         let mut open = true;
         let (mut go, mut cancel) = (false, false);
@@ -1560,7 +1541,7 @@ impl MarkdowntownApp {
         if go && let Some(line) = line {
             let editor_visible = self.settings.view_mode != ViewMode::Preview;
             let tab = &mut self.tabs[self.active];
-            let byte = editor::stats::line_start(&tab.doc.text, line);
+            let byte = editor::stats::line_start(tab.doc.text(), line);
             tab.jump_to(ctx, byte, editor_visible);
         }
     }
@@ -1583,7 +1564,7 @@ impl MarkdowntownApp {
                 let version = tab.doc.version();
                 let clicked = ui
                     .push_id(tab.id, |ui| {
-                        tab.outline.show(ui, &tab.doc.text, version, tab.top_byte)
+                        tab.outline.show(ui, tab.doc.text(), version, tab.top_byte)
                     })
                     .inner;
                 if let Some(byte) = clicked {
@@ -1695,7 +1676,7 @@ impl MarkdowntownApp {
     fn jump_to_anchor(&mut self, ctx: &egui::Context, anchor: &str) {
         let editor_visible = self.settings.view_mode != ViewMode::Preview;
         let tab = self.tab_mut();
-        match links::find_anchor(&tab.doc.text, anchor) {
+        match links::find_anchor(tab.doc.text(), anchor) {
             Some(byte) => tab.jump_to(ctx, byte, editor_visible),
             None => self.set_status(msg!(
                 "No heading for #{anchor}",
@@ -1740,9 +1721,14 @@ impl eframe::App for MarkdowntownApp {
         handle_wheel_zoom(&ctx);
         self.goto_line_window(&ctx);
         self.show_dialog(&ctx);
-
-        self.check_disk(&ctx);
         self.poll_export(&ctx);
+        if self.dialog.is_none() && !self.pending_open.is_empty() {
+            ctx.request_repaint();
+        }
+
+        if !self.allow_close {
+            self.check_disk(&ctx);
+        }
         self.write_drafts(&ctx);
         self.sync_settings(&ctx);
         let title = self.window_title();

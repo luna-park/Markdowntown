@@ -96,7 +96,7 @@ fn perf_idle_and_typing_frames() {
     let mut doc = Document::new_untitled(big_document());
     let mut editor = Editor::default();
     let mut preview = TestPreview::new(&ctx);
-    println!("document: {} KB", doc.text.len() / 1024);
+    println!("document: {} KB", doc.text().len() / 1024);
 
     // Прогрев: шрифты, кэши.
     for _ in 0..3 {
@@ -115,8 +115,7 @@ fn perf_idle_and_typing_frames() {
 
     let t = Instant::now();
     for i in 0..n {
-        doc.text.insert(10, if i % 2 == 0 { 'x' } else { 'y' });
-        doc.mark_edited();
+        doc.replace_range(10..10, if i % 2 == 0 { "x" } else { "y" });
         frame(&ctx, &mut editor, &mut preview, &mut doc);
     }
     println!(
@@ -146,8 +145,7 @@ fn perf_breakdown() {
         let idle = t.elapsed().as_secs_f64() * 1e3 / n as f64;
         let t = Instant::now();
         for i in 0..n {
-            doc.text.insert(10, if i % 2 == 0 { 'x' } else { 'y' });
-            doc.mark_edited();
+            doc.replace_range(10..10, if i % 2 == 0 { "x" } else { "y" });
             frame_with(&ctx, &mut editor, &mut preview, &mut doc, panes);
         }
         let typing = t.elapsed().as_secs_f64() * 1e3 / n as f64;
@@ -320,7 +318,7 @@ fn perf_first_tab_frames() {
 
         // Отдельно: первый кадр только редактора и только превью новой вкладки.
         for (pane, panes) in [("editor", Panes::Editor), ("preview", Panes::Preview)] {
-            let mut doc = Document::new_untitled(doc.text.clone());
+            let mut doc = Document::new_untitled(doc.text().to_owned());
             let mut editor = Editor::for_tab(8);
             let mut preview = TestPreview::new(&ctx);
             let t = Instant::now();

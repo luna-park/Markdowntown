@@ -105,7 +105,7 @@ impl Tab {
         match self.words {
             Some((v, words)) if v == version => words,
             _ => {
-                let words = crate::editor::stats::word_count(&self.doc.text);
+                let words = crate::editor::stats::word_count(self.doc.text());
                 self.words = Some((version, words));
                 words
             }
@@ -136,7 +136,7 @@ impl Tab {
         {
             drafts.remove(old_path.as_deref(), self.untitled_key);
         }
-        let draft = Draft::new(path, self.untitled_key, self.doc.text.clone());
+        let draft = Draft::new(path, self.untitled_key, self.doc.text().to_owned());
         match drafts.save(&draft) {
             Ok(()) => self.draft_written = Some(current),
             Err(e) => log::warn!("cannot write recovery draft: {e}"),
@@ -196,7 +196,7 @@ impl Tab {
         self.outline_jump = None;
         self.update_top_byte(
             ctx,
-            editor.byte_at_offset(&self.doc.text, editor.offset + SECTION_PROBE),
+            editor.byte_at_offset(self.doc.text(), editor.offset + SECTION_PROBE),
         );
     }
 
@@ -223,13 +223,13 @@ impl Tab {
             self.scroll_sync.observe(editor, preview);
             (None, None)
         } else {
-            self.scroll_sync.update(&self.doc.text, editor, preview)
+            self.scroll_sync.update(self.doc.text(), editor, preview)
         };
         if self.outline_jump.is_none() {
             let top = if self.scroll_sync.preview_leads() {
-                preview.byte_for_y(preview.offset + SECTION_PROBE, self.doc.text.len())
+                preview.byte_for_y(preview.offset + SECTION_PROBE, self.doc.text().len())
             } else {
-                editor.byte_at_offset(&self.doc.text, editor.offset + SECTION_PROBE)
+                editor.byte_at_offset(self.doc.text(), editor.offset + SECTION_PROBE)
             };
             self.update_top_byte(ui.ctx(), top);
         }
@@ -246,7 +246,7 @@ impl Tab {
         if self.outline_jump.is_none() {
             self.update_top_byte(
                 ctx,
-                preview.byte_for_y(preview.offset + SECTION_PROBE, self.doc.text.len()),
+                preview.byte_for_y(preview.offset + SECTION_PROBE, self.doc.text().len()),
             );
         }
     }
@@ -262,7 +262,7 @@ impl Tab {
     /// Переход по оглавлению: курсор на заголовок (если редактор виден) и прокрутка.
     pub fn jump_to(&mut self, ctx: &egui::Context, byte: usize, editor_visible: bool) {
         if editor_visible {
-            self.editor.jump_to(ctx, &self.doc.text, byte);
+            self.editor.jump_to(ctx, self.doc.text(), byte);
         }
         self.outline_jump = Some(byte);
         // Сразу подсветить выбранный раздел, не дожидаясь прокрутки.
@@ -275,8 +275,8 @@ impl Tab {
         let Some(byte) = self.outline_jump else {
             return;
         };
-        let target =
-            (preview.y_for_target(byte, self.doc.text.len()) - 8.0).clamp(0.0, preview.max_offset);
+        let target = (preview.y_for_target(byte, self.doc.text().len()) - 8.0)
+            .clamp(0.0, preview.max_offset);
         if (target - preview.offset).abs() > 1.0 {
             self.pending_scroll.1 = Some(target);
             self.scroll_sync.expect_preview(target);

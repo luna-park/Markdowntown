@@ -111,7 +111,7 @@ impl Preview {
             if !same_doc {
                 self.shown.clear();
             }
-            let split = segment::split_all(&doc.text);
+            let split = segment::split_all(doc.text());
             self.segments = split.segments;
             self.footnotes = split
                 .footnotes
@@ -134,7 +134,7 @@ impl Preview {
         let reveal = if preview_only {
             self.search.show(
                 ui,
-                &doc.text,
+                doc.text(),
                 doc.version(),
                 &self.segments,
                 &self.footnotes,
@@ -227,7 +227,7 @@ impl Preview {
                             footnote: Some(_), ..
                         } if !in_footnotes => {}
                         SegmentKind::Markdown { appendix, .. } => {
-                            let block = &doc.text[seg.range.clone()];
+                            let block = &doc.text()[seg.range.clone()];
                             let mut key = block_key(block, appendix, width, scale_bits);
                             if in_footnotes {
                                 key = key.rotate_left(1); // другой стиль — другая высота
@@ -602,14 +602,12 @@ fn show_markdown(
         viewer = viewer.default_implicit_uri_scheme(base);
     }
     let mut text = String::with_capacity(block_len + appendix.len());
-    text.push_str(&doc.text[seg.range.clone()]);
+    text.push_str(&doc.text()[seg.range.clone()]);
     text.push_str(appendix);
     let response = viewer.show_mut(ui, cache, &mut text);
     if response.response.changed() {
         // Чекбокс меняет «[ ]» на «[x]» — длина блока прежняя, хвост не трогается.
-        doc.text
-            .replace_range(seg.range.clone(), &text[..text.len() - appendix.len()]);
-        doc.mark_edited();
+        doc.replace_range(seg.range.clone(), &text[..text.len() - appendix.len()]);
         return true;
     }
     false

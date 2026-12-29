@@ -70,11 +70,18 @@ struct DiskStamp {
 
 impl DiskStamp {
     fn read(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        Some(Self {
-            modified: meta.modified().ok()?,
-            len: meta.len(),
-        })
+        Self::try_read(path).ok().flatten()
+    }
+
+    fn try_read(path: &Path) -> io::Result<Option<Self>> {
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Some(Self {
+                modified: meta.modified()?,
+                len: meta.len(),
+            })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -86,7 +93,7 @@ pub enum DiskChange {
 }
 
 pub struct Document {
-    pub text: String,
+    text: String,
     /// Уникален для каждого созданного/загруженного документа.
     id: u64,
     path: Option<PathBuf>,
@@ -158,12 +165,15 @@ impl Document {
     /// (только метаданные) — можно опрашивать раз в секунду.
     pub fn disk_change(&self) -> Option<DiskChange> {
         let path = self.path.as_deref()?;
-        let known = self.disk?;
-        match DiskStamp::read(path) {
-            None => Some(DiskChange::Removed),
-            Some(now) if now != known => Some(DiskChange::Modified),
-            Some(_) => None,
+        let current = DiskStamp::try_read(path).ok()?;
+        if current == self.disk {
+            return None;
         }
+        Some(if current.is_some() {
+            DiskChange::Modified
+        } else {
+            DiskChange::Removed
+        })
     }
 
     /// Пользователь решил оставить свою версию: больше не сообщать об этом изменении
@@ -185,15 +195,40 @@ impl Document {
     }
 
     pub fn save_as(&mut self, path: &Path) -> io::Result<()> {
-        write_atomic(path, &encode(&self.text, self.format))?;
+        let bytes = encode(&self.text, self.format);
+        if self
+            .path()
+            .is_some_and(|p| crate::settings::same_path(p, path))
+            && DiskStamp::try_read(path)? != self.disk
+        {
+            return Err(io::Error::other("file changed on disk"));
+        }
+        write_atomic(path, &bytes)?;
         self.path = Some(path.to_owned());
         self.dirty = false;
         self.disk = DiskStamp::read(path);
         Ok(())
     }
 
-    /// Вызывать после любого изменения `text`.
-    pub fn mark_edited(&mut self) {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Виджет сообщает об изменении без копирования документа каждый кадр.
+    pub fn edit<T>(&mut self, edit: impl FnOnce(&mut String) -> (T, bool)) -> T {
+        let (output, changed) = edit(&mut self.text);
+        if changed {
+            self.mark_edited();
+        }
+        output
+    }
+
+    pub fn replace_range(&mut self, range: std::ops::Range<usize>, replacement: &str) {
+        self.text.replace_range(range, replacement);
+        self.mark_edited();
+    }
+
+    fn mark_edited(&mut self) {
         self.dirty = true;
         self.revision += 1;
     }
@@ -301,6 +336,33 @@ mod tests {
         let (text, format) = decode(bytes).unwrap();
         assert!(!text.contains('\r'));
         assert_eq!(encode(&text, format), bytes);
+    }
+
+    #[test]
+    fn repeat_save_as_and_external_replacement() {
+        let path = std::env::temp_dir().join(format!("mdtown-repeat-{}.md", std::process::id()));
+        let mut doc = Document::new_untitled("first");
+        doc.save_as(&path).unwrap();
+        let before = doc.version();
+        doc.edit(|_| ((), false));
+        assert_eq!(doc.version(), before);
+        doc.replace_range(0..5, "second");
+        assert_ne!(doc.version(), before);
+        doc.save_as(&path).unwrap();
+        assert_eq!(Document::load(&path).unwrap().text(), "second");
+        doc.replace_range(0..6, "third");
+        std::fs::write(&path, "other program").unwrap();
+        assert!(doc.save_as(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"other program");
+        doc.accept_disk_state();
+        doc.save().unwrap();
+        assert_eq!(Document::load(&path).unwrap().text(), "third");
+        std::fs::remove_file(&path).unwrap();
+        doc.accept_disk_state();
+        std::fs::write(&path, "recreated").unwrap();
+        assert!(doc.save().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"recreated");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
